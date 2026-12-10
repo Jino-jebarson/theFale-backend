@@ -10,12 +10,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.text.Normalizer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Canonical 6-factor Clinical Matching Engine shared 1:1 with frontend clinicalMatchingEngine.ts.
- * Computes deterministic, boundary-safe clinical compatibility scores (10 - 99%) across
+ * Canonical weighted matching engine shared with frontend clinicalMatchingEngine.ts.
+ * Computes deterministic, boundary-safe compatibility scores (0 - 100) across
  * Candidate, Admin, and Facility views.
  */
 public final class ClinicalMatchingEngine {
@@ -65,17 +66,17 @@ public final class ClinicalMatchingEngine {
     private static final List<SpecialtyDomain> SPECIALTY_DOMAINS = List.of(
             new SpecialtyDomain("CRITICAL_CARE",
                     List.of("icu", "ccu", "micu", "sicu", "picu", "nicu", "critical care", "intensive care",
-                            "acute care", "resuscitation", "ventilator", "intubation", "central line", "bls", "acls", "code blue", "abg", "airway"),
+                            "acute care"),
                     List.of("EMERGENCY", "CARDIOLOGY", "SURGERY_OT")),
             new SpecialtyDomain("EMERGENCY",
-                    List.of("emergency", "casualty", "trauma", "er", "ed", "triage", "ambulance", "acute"),
+                    List.of("emergency", "casualty", "trauma", "triage", "ambulance", "acute care"),
                     List.of("CRITICAL_CARE", "SURGERY_OT")),
             new SpecialtyDomain("CARDIOLOGY",
                     List.of("cardiology", "cardiac", "cath lab", "coronary", "cardiothoracic", "ctvs",
                             "echo", "ecg", "angioplasty", "stemi", "arrhythmia", "heart"),
                     List.of("CRITICAL_CARE")),
             new SpecialtyDomain("SURGERY_OT",
-                    List.of("operation theatre", "operation theater", "ot", "general surgery", "surgical",
+                    List.of("operation theatre", "operation theater", "ot nurse", "ot technician", "general surgery", "surgical",
                             "laparoscopic", "post-op", "pacu", "scrub", "circulating", "sterilization", "cssd", "anesthesia"),
                     List.of("CRITICAL_CARE", "EMERGENCY")),
             new SpecialtyDomain("PEDIATRICS_NEONATOLOGY",
@@ -109,13 +110,29 @@ public final class ClinicalMatchingEngine {
                     List.of()),
             new SpecialtyDomain("PHYSIOTHERAPY",
                     List.of("physiotherapy", "rehabilitation", "mobility", "exercise therapy", "stroke rehab", "post-op rehab"),
-                    List.of("ORTHOPEDICS", "NEUROLOGY_NEUROSURGERY"))
+                    List.of("ORTHOPEDICS", "NEUROLOGY_NEUROSURGERY")),
+            new SpecialtyDomain("ANESTHESIOLOGY", List.of("anesthesiology", "anaesthesiology", "anesthesia", "anaesthesia", "anesthetist", "anaesthetist"), List.of("CRITICAL_CARE", "SURGERY_OT")),
+            new SpecialtyDomain("DERMATOLOGY", List.of("dermatology", "dermatologist", "skin clinic"), List.of()),
+            new SpecialtyDomain("OPHTHALMOLOGY", List.of("ophthalmology", "ophthalmologist", "optometry", "optometrist", "eye clinic"), List.of()),
+            new SpecialtyDomain("ENT", List.of("otolaryngology", "otorhinolaryngology", "ent specialist", "ear nose throat"), List.of()),
+            new SpecialtyDomain("UROLOGY", List.of("urology", "urologist", "urinary"), List.of()),
+            new SpecialtyDomain("GASTROENTEROLOGY", List.of("gastroenterology", "gastroenterologist", "hepatology", "endoscopy"), List.of()),
+            new SpecialtyDomain("PULMONOLOGY", List.of("pulmonology", "pulmonologist", "respiratory medicine", "chest medicine"), List.of("CRITICAL_CARE")),
+            new SpecialtyDomain("PSYCHIATRY", List.of("psychiatry", "psychiatrist", "mental health"), List.of()),
+            new SpecialtyDomain("ENDOCRINOLOGY", List.of("endocrinology", "endocrinologist", "diabetes clinic"), List.of("GENERAL_MEDICINE")),
+            new SpecialtyDomain("RHEUMATOLOGY", List.of("rheumatology", "rheumatologist"), List.of("GENERAL_MEDICINE")),
+            new SpecialtyDomain("INFECTIOUS_DISEASE", List.of("infectious disease", "infectious diseases", "infection control"), List.of("GENERAL_MEDICINE")),
+            new SpecialtyDomain("GERIATRICS", List.of("geriatrics", "geriatric medicine", "elder care"), List.of("GENERAL_MEDICINE")),
+            new SpecialtyDomain("DENTISTRY", List.of("dentistry", "dentist", "dental surgery", "oral surgery"), List.of("SURGERY_OT")),
+            new SpecialtyDomain("NUTRITION", List.of("nutrition", "dietitian", "dietician", "dietetics"), List.of()),
+            new SpecialtyDomain("SPEECH_THERAPY", List.of("speech therapy", "speech-language", "speech pathologist", "audiology", "audiologist"), List.of()),
+            new SpecialtyDomain("NURSING", List.of("nursing", "registered nurse", "staff nurse", "nurse"), List.of("CRITICAL_CARE", "GENERAL_MEDICINE"))
     );
 
     private static final Pattern NUMBER_PATTERN = Pattern.compile("(\\d+(?:\\.\\d+)?)");
 
     public static int calculateJobMatch(CandidateProfile candidate, boolean isStudent, JobPosting job) {
-        if (candidate == null || job == null) return 50;
+        if (candidate == null || job == null) return 0;
 
         String candRoleStr = joinNonBlank(candidate.getProfession(), candidate.getQualification(), candidate.getCourse());
         ClinicalCadre candidateCadre = isStudent ? ClinicalCadre.STUDENT : detectCadre(candRoleStr);
@@ -134,7 +151,7 @@ public final class ClinicalMatchingEngine {
                 jobCadre,
                 isStudent,
                 job.isInternship(),
-                joinNonBlank(candidate.getSpecialty(), candidate.getSubSpecialties()),
+                joinNonBlank(candidate.getSpecialty(), candidate.getSubSpecialties(), candidate.getCourse()),
                 jobText,
                 parseStringList(candidate.getSkills()),
                 candidate.getExperienceYears(),
@@ -150,7 +167,7 @@ public final class ClinicalMatchingEngine {
     }
 
     public static int calculateShiftMatch(CandidateProfile candidate, boolean isStudent, LocumShift shift, FacilityProfile facility) {
-        if (candidate == null || shift == null) return 50;
+        if (candidate == null || shift == null) return 0;
 
         String candRoleStr = joinNonBlank(candidate.getProfession(), candidate.getQualification(), candidate.getCourse());
         ClinicalCadre candidateCadre = isStudent ? ClinicalCadre.STUDENT : detectCadre(candRoleStr);
@@ -164,7 +181,7 @@ public final class ClinicalMatchingEngine {
                 shiftCadre,
                 isStudent,
                 false,
-                joinNonBlank(candidate.getSpecialty(), candidate.getSubSpecialties()),
+                joinNonBlank(candidate.getSpecialty(), candidate.getSubSpecialties(), candidate.getCourse()),
                 shiftText,
                 parseStringList(candidate.getSkills()),
                 candidate.getExperienceYears(),
@@ -178,19 +195,11 @@ public final class ClinicalMatchingEngine {
                 candidate.getKycStatus()
         );
 
-        // Verified hospital shift rating bonus for eligible clinicians (never penalizes 0-rating newcomers)
-        if (!isStudent && baseScore > 28
-                && candidate.getShiftRatingCount() != null && candidate.getShiftRatingCount() > 0
-                && candidate.getShiftRatingAvg() != null) {
-            double avg = candidate.getShiftRatingAvg().doubleValue();
-            int ratingBoost = avg >= 4.5 ? 3 : (avg >= 4.0 ? 2 : (avg >= 3.5 ? 1 : 0));
-            return Math.min(99, baseScore + ratingBoost);
-        }
         return baseScore;
     }
 
     public static int calculateResdexMatch(CandidateProfile candidate, boolean isStudent, FacilityProfile facility, List<JobPosting> facilityOpenJobs) {
-        if (candidate == null) return 50;
+        if (candidate == null) return 0;
         if (facilityOpenJobs != null && !facilityOpenJobs.isEmpty()) {
             int best = 0;
             for (JobPosting j : facilityOpenJobs) {
@@ -206,7 +215,7 @@ public final class ClinicalMatchingEngine {
                 ClinicalCadre.UNKNOWN,
                 isStudent,
                 isStudent,
-                joinNonBlank(candidate.getSpecialty(), candidate.getSubSpecialties()),
+                joinNonBlank(candidate.getSpecialty(), candidate.getSubSpecialties(), candidate.getCourse()),
                 facilityHires,
                 parseStringList(candidate.getSkills()),
                 candidate.getExperienceYears(),
@@ -249,8 +258,8 @@ public final class ClinicalMatchingEngine {
                 professionScore = 0;
                 cadreMismatch = true;
             }
-        } else if (candidateCadre == ClinicalCadre.UNKNOWN || jobCadre == ClinicalCadre.UNKNOWN) {
-            professionScore = 20;
+        } else if (candidateCadre == ClinicalCadre.UNKNOWN || (!isStudent && jobCadre == ClinicalCadre.UNKNOWN)) {
+            professionScore = 0;
         } else if (candidateCadre == jobCadre) {
             professionScore = 35;
         } else {
@@ -279,9 +288,9 @@ public final class ClinicalMatchingEngine {
             } else if (jobDomains.contains("GENERAL_MEDICINE") || candDomains.contains("GENERAL_MEDICINE")) {
                 specialtyScore = 12;
             } else if (candidateSpecText == null || candidateSpecText.isBlank()) {
-                specialtyScore = 8;
+                specialtyScore = 0;
             } else {
-                specialtyScore = 2;
+                specialtyScore = 0;
             }
         }
 
@@ -289,7 +298,7 @@ public final class ClinicalMatchingEngine {
         int skillsScore;
         if (!candidateSkills.isEmpty()) {
             int hits = 0;
-            for (String skill : candidateSkills) {
+            for (String skill : candidateSkills.stream().map(String::trim).filter(s -> !s.isBlank()).distinct().toList()) {
                 if (containsWordBoundary(jobText, skill)) {
                     hits++;
                 }
@@ -297,9 +306,9 @@ public final class ClinicalMatchingEngine {
             if (hits >= 3) skillsScore = 15;
             else if (hits == 2) skillsScore = 12;
             else if (hits == 1) skillsScore = 9;
-            else skillsScore = 3;
+            else skillsScore = 0;
         } else {
-            skillsScore = (candidateCadre == jobCadre && candidateCadre != ClinicalCadre.UNKNOWN) ? 7 : 4;
+            skillsScore = 0;
         }
 
         // 4. Experience Alignment (Max 10 pts)
@@ -307,44 +316,47 @@ public final class ClinicalMatchingEngine {
 
         // 5. Location & Relocation Feasibility (Max 8 pts)
         int locationScore;
-        String cCity = candidateCity != null ? candidateCity.trim().toLowerCase(Locale.ROOT) : "";
-        String jCity = jobCity != null ? jobCity.trim().toLowerCase(Locale.ROOT) : "";
-        if (!cCity.isEmpty() && !jCity.isEmpty() && (cCity.contains(jCity) || jCity.contains(cCity))) {
+        String cCity = normalizeLocation(candidateCity);
+        String jCity = normalizeLocation(jobCity);
+        if (!cCity.isEmpty() && !jCity.isEmpty() && cCity.equals(jCity)) {
             locationScore = 8;
-        } else if (!jCity.isEmpty() && preferredCities.stream().anyMatch(p -> jCity.contains(p) || p.contains(jCity))) {
+        } else if (!jCity.isEmpty() && preferredCities.stream().map(ClinicalMatchingEngine::normalizeLocation).anyMatch(jCity::equals)) {
             locationScore = 8;
         } else if (relocate) {
             locationScore = 5;
-        } else if (cCity.isEmpty() || jCity.isEmpty()) {
+        } else if (jCity.isEmpty()) {
             locationScore = 5;
+        } else if (cCity.isEmpty()) {
+            locationScore = 0;
         } else {
-            locationScore = 2;
+            locationScore = 0;
         }
 
-        // 6. Qualification & KYC Verification (Max 7 pts)
+        // 6. Required qualification fit (Max 7 pts). KYC is an eligibility gate, not a similarity bonus.
         int qualificationScore = 0;
         String cq = candidateQual != null ? candidateQual.toLowerCase(Locale.ROOT) : "";
         String jq = jobReqQual != null ? jobReqQual.toLowerCase(Locale.ROOT) : "";
         if (!jq.isBlank()) {
-            if (!cq.isBlank() && (containsWordBoundary(cq, jq) || containsWordBoundary(jq, cq) || containsWordBoundary(jobText, cq))) {
-                qualificationScore += 4;
+            boolean qualificationMatches = java.util.Arrays.stream(jq.split("\\s*(?:/|\\||,|\\bor\\b)\\s*"))
+                    .map(String::trim)
+                    .filter(required -> !required.isBlank())
+                    .anyMatch(required -> containsWordBoundary(cq, required) || containsWordBoundary(required, cq));
+            if (!cq.isBlank() && qualificationMatches) {
+                qualificationScore += 7;
             } else {
-                qualificationScore += 1;
+                qualificationScore += 0;
             }
         } else {
-            qualificationScore += !cq.isBlank() ? 3 : 2;
-        }
-        if ("VERIFIED".equalsIgnoreCase(kycStatus)) {
-            qualificationScore += 3;
-        } else if (!"REJECTED".equalsIgnoreCase(kycStatus)) {
-            qualificationScore += 1;
+            qualificationScore += 7;
         }
 
         int total = professionScore + specialtyScore + skillsScore + experienceScore + locationScore + qualificationScore;
         if (cadreMismatch) {
             total = Math.min(28, total);
+        } else if (candidateCadre == ClinicalCadre.UNKNOWN || (!isStudent && jobCadre == ClinicalCadre.UNKNOWN)) {
+            total = Math.min(69, total);
         }
-        return Math.max(10, Math.min(99, total));
+        return Math.max(0, Math.min(100, total));
     }
 
     private static int computeExperienceScore(String candidateExpStr, String jobExpRequiredStr) {
@@ -352,13 +364,13 @@ public final class ClinicalMatchingEngine {
         Double candYrs = parseMinYears(candidateExpStr);
 
         if (reqMin == null) {
-            return candYrs != null && candYrs > 0 ? 9 : 7;
+            return 10;
         }
         if (reqMin <= 0.0) {
             return 10;
         }
         if (candYrs == null) {
-            return 5;
+            return 0;
         }
         if (candYrs >= reqMin) {
             return 10;
@@ -419,6 +431,12 @@ public final class ClinicalMatchingEngine {
         return p.matcher(haystack).find();
     }
 
+    private static String normalizeLocation(String value) {
+        if (value == null) return "";
+        return Normalizer.normalize(value, Normalizer.Form.NFKC).trim().toLowerCase(Locale.ROOT)
+                .replaceAll("[^\\p{L}\\p{N}]+", " ").trim().replaceAll("\\s+", " ");
+    }
+
     private static String joinNonBlank(String... parts) {
         StringBuilder sb = new StringBuilder();
         for (String p : parts) {
@@ -439,7 +457,7 @@ public final class ClinicalMatchingEngine {
         }
         for (String token : trimmed.split(",")) {
             String clean = token.replace("\"", "").trim().toLowerCase(Locale.ROOT);
-            if (!clean.isEmpty()) out.add(clean);
+            if (!clean.isEmpty() && !out.contains(clean)) out.add(clean);
         }
         return out;
     }

@@ -1,6 +1,7 @@
 package com.thefale.controller;
 
 import com.thefale.dto.*;
+import com.thefale.entity.HuddlePost;
 import com.thefale.security.CustomUserPrincipal;
 import com.thefale.service.HuddleService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -22,6 +23,7 @@ import java.util.UUID;
 public class HuddleController {
 
     private final HuddleService huddleService;
+    private final com.thefale.service.HuddleSocialService huddleSocialService;
 
     @GetMapping("/posts")
     @Operation(summary = "Get live clinical community posts with field filter")
@@ -38,8 +40,76 @@ public class HuddleController {
             @AuthenticationPrincipal CustomUserPrincipal principal,
             @Valid @RequestBody CreateHuddlePostRequest request) {
         HuddlePostDto post = huddleService.createPost(principal, request);
+        huddleSocialService.notifyFollowersOfPost(principal.getId(), post);
         return ResponseEntity.ok(ApiResponse.success("Post published to Huddle", post));
     }
+
+    @GetMapping("/social/me/following")
+    @PreAuthorize("isAuthenticated()")
+    @Operation(summary = "List Huddle profiles followed by the signed-in user")
+    public ResponseEntity<ApiResponse<List<HuddleSocialProfileDto>>> getFollowing(
+            @AuthenticationPrincipal CustomUserPrincipal principal) {
+        return ResponseEntity.ok(ApiResponse.success(huddleSocialService.following(principal.getId())));
+    }
+
+    @GetMapping("/social/profiles/{userId}")
+    @PreAuthorize("isAuthenticated()")
+    @Operation(summary = "View a public Huddle member or hospital profile")
+    public ResponseEntity<ApiResponse<HuddleSocialProfileDto>> getSocialProfile(
+            @AuthenticationPrincipal CustomUserPrincipal principal, @PathVariable UUID userId) {
+        return ResponseEntity.ok(ApiResponse.success(huddleSocialService.profile(userId, principal.getId())));
+    }
+
+    @GetMapping("/social/profiles/{userId}/followers")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<ApiResponse<List<HuddleSocialProfileDto>>> getFollowers(
+            @AuthenticationPrincipal CustomUserPrincipal principal, @PathVariable UUID userId) {
+        return ResponseEntity.ok(ApiResponse.success(huddleSocialService.followers(userId, principal.getId())));
+    }
+
+    @GetMapping("/social/profiles/{userId}/following")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<ApiResponse<List<HuddleSocialProfileDto>>> getProfileFollowing(
+            @AuthenticationPrincipal CustomUserPrincipal principal, @PathVariable UUID userId) {
+        return ResponseEntity.ok(ApiResponse.success(huddleSocialService.profileFollowing(userId, principal.getId())));
+    }
+
+    @PostMapping("/social/profiles/{userId}/follow")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<ApiResponse<HuddleSocialProfileDto>> followProfile(
+            @AuthenticationPrincipal CustomUserPrincipal principal, @PathVariable UUID userId) {
+        return ResponseEntity.ok(ApiResponse.success("Following Huddle profile", huddleSocialService.follow(principal.getId(), userId)));
+    }
+
+    @DeleteMapping("/social/profiles/{userId}/follow")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<ApiResponse<Void>> unfollowProfile(
+            @AuthenticationPrincipal CustomUserPrincipal principal, @PathVariable UUID userId) {
+        huddleSocialService.unfollow(principal.getId(), userId);
+        return ResponseEntity.ok(ApiResponse.success("Unfollowed Huddle profile"));
+    }
+
+    @DeleteMapping("/social/me/followers/{followerId}")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<ApiResponse<Void>> removeFollower(
+            @AuthenticationPrincipal CustomUserPrincipal principal, @PathVariable UUID followerId) {
+        huddleSocialService.removeFollower(principal.getId(), followerId);
+        return ResponseEntity.ok(ApiResponse.success("Follower removed"));
+    }
+
+    @PostMapping("/social/posts/{postId}/repost")
+    @PreAuthorize("isAuthenticated()")
+    @Operation(summary = "Repost a public Huddle post to the signed-in user's followers")
+    public ResponseEntity<ApiResponse<HuddlePostDto>> repost(
+            @AuthenticationPrincipal CustomUserPrincipal principal,
+            @PathVariable UUID postId,
+            @RequestBody(required = false) RepostHuddlePostRequest request) {
+        HuddlePost repost = huddleSocialService.repost(principal.getId(), postId, request == null ? null : request.getNote());
+        return ResponseEntity.ok(ApiResponse.success("Post shared with your followers", huddleService.mapPostToDto(repost)));
+    }
+
+    @lombok.Data
+    public static class RepostHuddlePostRequest { private String note; }
 
     @PutMapping("/posts/{id}")
     @PreAuthorize("isAuthenticated()")

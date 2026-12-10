@@ -30,7 +30,7 @@ import java.util.stream.Collectors;
 public class ShiftManagementService {
 
     private static final Set<String> NON_FINAL_CLAIM_STATUSES = Set.of(
-            "CANCELLED", "WITHDRAWN", "REJECTED", "SLOT_FILLED", "NO_SHOW"
+            "CANCELLED", "WITHDRAWN", "REJECTED", "SLOT_FILLED", "NO_SHOW", "EXPIRED"
     );
     private static final Set<String> LOCKED_DUTY_STATUSES = Set.of(
             "CONFIRMED", "CHECKED_IN", "IN_PROGRESS", "TIMESHEET_SUBMITTED", "COMPLETED", "DISPUTED"
@@ -49,6 +49,7 @@ public class ShiftManagementService {
     private final PlatformSettingRepository platformSettingRepository;
     private final NotificationRepository notificationRepository;
     private final AuditLogService auditLogService;
+    private final FacilityShiftBenchService facilityShiftBenchService;
 
     @Transactional(readOnly = true)
     public FacilityShiftPolicyDto getFacilityShiftPolicy(CustomUserPrincipal principal) {
@@ -177,6 +178,7 @@ public class ShiftManagementService {
 
         shift.setDetails(request.getDetails());
         LocumShift saved = locumShiftRepository.save(shift);
+        if (autoApprove) facilityShiftBenchService.beginPriorityWindowIfEligible(saved);
         auditLogService.logEvent(principal.getId(), autoApprove ? "SHIFT_POSTED_AUTO_LIVE" : "SHIFT_POSTED", "LocumShift", saved.getId().toString(), null);
 
         if (autoApprove) {
@@ -335,7 +337,16 @@ public class ShiftManagementService {
                     .orElse(false);
         }
 
-        List<LocumShift> openShifts = locumShiftRepository.findOpenShifts();
+        Instant now = Instant.now();
+        Instant claimCutoff = now.plus(2, java.time.temporal.ChronoUnit.HOURS);
+        final CandidateProfile requestingCandidate = candidate;
+        List<LocumShift> openShifts = locumShiftRepository.findOpenShifts().stream()
+                .filter(s -> s.getStartAt() != null && s.getStartAt().isAfter(claimCutoff))
+                .filter(s -> s.getBenchPriorityUntil() == null || !s.getBenchPriorityUntil().isAfter(now)
+                        || (requestingCandidate != null
+                        && facilityShiftBenchService.hasActiveBenchAccess(s.getFacilityId(), requestingCandidate.getId())
+                        && facilityShiftBenchService.isCurrentlyEligible(requestingCandidate, s)))
+                .collect(Collectors.toList());
         java.util.Map<UUID, LocumShift> orderedShifts = new java.util.LinkedHashMap<>();
         openShifts.forEach(s -> orderedShifts.put(s.getId(), s));
 
@@ -346,7 +357,7 @@ public class ShiftManagementService {
             for (ShiftClaim c : myClaims) {
                 claimsByShiftId.putIfAbsent(c.getShiftId(), c);
                 String st = c.getStatus() != null ? c.getStatus().toUpperCase() : "";
-                boolean isWithdrawnOrCancelled = "CANCELLED".equals(st) || "WITHDRAWN".equals(st);
+                boolean isWithdrawnOrCancelled = "CANCELLED".equals(st) || "WITHDRAWN".equals(st) || "EXPIRED".equals(st);
                 if (!isWithdrawnOrCancelled && !orderedShifts.containsKey(c.getShiftId())) {
                     missingShiftIds.add(c.getShiftId());
                 }
@@ -375,7 +386,10 @@ public class ShiftManagementService {
                     Integer matchScore = finalCandidate != null
                             ? ClinicalMatchingEngine.calculateShiftMatch(finalCandidate, finalCandIsStudent, s, facility)
                             : null;
-                    return mapToDto(s, facility, hasClaimed, matchScore);
+                    LocumShiftDto dto = mapToDto(s, facility, hasClaimed, matchScore);
+                    dto.setCandidateBenchAccess(requestingCandidate != null
+                            && facilityShiftBenchService.hasActiveBenchAccess(s.getFacilityId(), requestingCandidate.getId()));
+                    return dto;
                 })
                 .collect(Collectors.toList());
     }
@@ -542,6 +556,7 @@ public class ShiftManagementService {
 
     public void notifyUrgentLocalClinicians(LocumShift shift, FacilityProfile facility) {
         if (facility == null) return;
+        if (shift.getBenchPriorityUntil() != null && shift.getBenchPriorityUntil().isAfter(Instant.now())) return;
         boolean urgentOrSurge = shift.isUrgent() || (shift.getSurgeRatePerHour() != null && shift.getSurgeRatePerHour().compareTo(BigDecimal.ZERO) > 0);
         if (!urgentOrSurge) return;
 
@@ -569,6 +584,10 @@ public class ShiftManagementService {
                     .read(false)
                     .build());
         }
+    }
+
+    public void beginBenchPriorityWindow(LocumShift shift) {
+        facilityShiftBenchService.beginPriorityWindowIfEligible(shift);
     }
 
     private void validateShiftTimesAndFloor(PostShiftRequest request) {
@@ -664,6 +683,7 @@ public class ShiftManagementService {
                 .platformFeeGstPercent(ShiftCharges.zero(s.getPlatformFeeGstPercent()).doubleValue()).platformFeeGstPaise(gstPaise)
                 .totalEscrowRequiredPaise(totalEscrowPaise)
                 .autoApproved(s.isAutoApproved())
+                .benchPriorityUntil(s.getBenchPriorityUntil())
                 .hasClaimed(hasClaimed)
                 .matchScore(matchScore)
                 .build();

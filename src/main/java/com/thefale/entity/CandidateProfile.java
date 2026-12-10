@@ -122,6 +122,9 @@ public class CandidateProfile {
     @Column(name = "preferred_cities", columnDefinition = "TEXT")
     private String preferredCities;
 
+    @Column(name = "weekly_availability", columnDefinition = "TEXT")
+    private String weeklyAvailability;
+
     @Builder.Default
     @Column(name = "open_to_work")
     private Boolean openToWork = true;
@@ -168,6 +171,9 @@ public class CandidateProfile {
     @Builder.Default
     @Column(name = "completed_shifts_count", nullable = false)
     private Integer completedShiftsCount = 0;
+
+    @Column(name = "shift_access_blocked_until")
+    private Instant shiftAccessBlockedUntil;
 
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)

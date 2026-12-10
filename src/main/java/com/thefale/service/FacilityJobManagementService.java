@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -172,10 +173,14 @@ public class FacilityJobManagementService {
                 return mapShiftClaimToDto(updated, shift, facility.getId());
             } else if ("REJECTED".equalsIgnoreCase(request.getStatus()) || "NO_SHOW".equalsIgnoreCase(request.getStatus())) {
                 boolean isNoShow = "NO_SHOW".equalsIgnoreCase(request.getStatus());
-                if (isNoShow ? !"CONFIRMED".equals(claim.getStatus()) || java.time.Instant.now().isBefore(shift.getStartAt())
+                if (isNoShow ? !"CONFIRMED".equals(claim.getStatus()) || java.time.Instant.now().isBefore(shift.getStartAt().plus(1, java.time.temporal.ChronoUnit.HOURS))
                         : !Set.of("CLAIMED", "CLAIM_PENDING_ADMIN", "CONFIRMED").contains(claim.getStatus()))
                     throw new BadRequestException("This duty cannot be declined or marked no-show in its current state. Use the dispute workflow.");
                 claim.setStatus(isNoShow ? "NO_SHOW" : "REJECTED");
+                if (isNoShow) {
+                    claim.setNoShowAt(java.time.Instant.now());
+                    claim.setReliabilityStrikePoints(2);
+                }
                 claim.setPayoutStatus("REFUNDED");
                 claim.setCheckInPin(null);
                 shiftClaimRepository.save(claim);
@@ -192,6 +197,7 @@ public class FacilityJobManagementService {
 
                 CandidateProfile candidate = candidateProfileRepository.findById(claim.getCandidateId()).orElse(null);
                 if (candidate != null) {
+                    if (isNoShow) shiftClaimService.applyReliabilityPolicy(candidate);
                     Notification notification = Notification.builder()
                             .userId(candidate.getUserId())
                             .title((isNoShow ? "Marked No-Show: " : "Shift Claim Declined: ") + shift.getTitle())
@@ -207,6 +213,9 @@ public class FacilityJobManagementService {
             } else if ("CONFIRMED".equalsIgnoreCase(request.getStatus()) || "CONFIRM_SHIFT".equalsIgnoreCase(request.getStatus()) || "HIRED".equalsIgnoreCase(request.getStatus())) {
                 if (!Set.of("CLAIMED", "CLAIM_PENDING_ADMIN").contains(claim.getStatus().toUpperCase())) {
                     throw new BadRequestException("Cannot confirm shift claim from status " + claim.getStatus());
+                }
+                if (claim.getClaimExpiresAt() != null && !claim.getClaimExpiresAt().isAfter(java.time.Instant.now())) {
+                    throw new BadRequestException("This request has expired because the confirmation deadline passed. The candidate can claim another open shift.");
                 }
                 if (!Set.of("OPEN", "FILLED").contains(shift.getStatus()) || shift.getSlotsClaimed() >= shift.getOpenings())
                     throw new BadRequestException("All shift slots are already confirmed or this shift is closed.");
@@ -291,6 +300,11 @@ public class FacilityJobManagementService {
             targetStatus = "HIRED";
         }
 
+        if ("INTERVIEW".equals(targetStatus)
+                && (request.getInterviewScheduledAt() == null || !request.getInterviewScheduledAt().isAfter(Instant.now()))) {
+            throw new BadRequestException("Choose a future interview date and time before inviting the candidate.");
+        }
+
         // Strict Valid-Transition Checks:
         // SHORTLISTED -> INTERVIEW, HIRED, REJECTED
         // INTERVIEW -> OFFERED, HIRED, REJECTED
@@ -299,7 +313,7 @@ public class FacilityJobManagementService {
         if ("SHORTLISTED".equals(currentStatus)) {
             isValid = "INTERVIEW".equals(targetStatus) || "REJECTED".equals(targetStatus) || "HIRED".equals(targetStatus);
         } else if ("INTERVIEW".equals(currentStatus)) {
-            isValid = "OFFERED".equals(targetStatus) || "REJECTED".equals(targetStatus) || "HIRED".equals(targetStatus);
+            isValid = "INTERVIEW".equals(targetStatus) || "OFFERED".equals(targetStatus) || "REJECTED".equals(targetStatus) || "HIRED".equals(targetStatus);
         } else if ("OFFERED".equals(currentStatus)) {
             isValid = "HIRED".equals(targetStatus) || "REJECTED".equals(targetStatus);
         }
@@ -378,7 +392,11 @@ public class FacilityJobManagementService {
                     : "Application Update: " + targetStatus;
             String notifMessage;
             if ("REJECTED".equalsIgnoreCase(targetStatus)) {
-                notifMessage = "Thank you for interviewing for " + job.getTitle() + " at " + facility.getHospitalName() + ". At this time, the hospital has decided to proceed with other candidates. Your verified credentials remain active for other hospital openings.";
+                String stageContext = "INTERVIEW".equalsIgnoreCase(currentStatus)
+                        ? "After reviewing your interview, "
+                        : "After reviewing your application, ";
+                notifMessage = stageContext + facility.getHospitalName() + " has decided not to move forward with your application for "
+                        + job.getTitle() + ". You can continue applying for other opportunities.";
             } else if ("INTERVIEW".equalsIgnoreCase(targetStatus) && application.getInterviewScheduledAt() != null) {
                 String interviewTime = java.time.format.DateTimeFormatter
                         .ofPattern("EEE, dd MMM yyyy 'at' hh:mm a")
@@ -415,6 +433,17 @@ public class FacilityJobManagementService {
                 .facilityId(job.getFacilityId())
                 .facilityName(facility.getHospitalName())
                 .facilityCity(facility.getCity())
+                .facilityAccreditation(facility.getAccreditationLevel())
+                .facilityKycStatus(facility.getKycStatus())
+                .facilityAbout(facility.getAbout())
+                .facilityType(facility.getFacilityType())
+                .facilityWebsite(facility.getWebsite())
+                .facilityArea(facility.getArea())
+                .facilityState(facility.getState())
+                .facilityPincode(facility.getPincode())
+                .facilityLogoUrl(facility.getLogoUrl())
+                .facilityBeds(facility.getBeds())
+                .facilityIcuBeds(facility.getIcuBeds())
                 .city(job.getCity())
                 .workLocation(job.getCity())
                 .title(job.getTitle())
@@ -475,7 +504,7 @@ public class FacilityJobManagementService {
         boolean candIsStudent = user != null && "STUDENT".equalsIgnoreCase(user.getCandidateLevel());
         int canonicalScore = (candidate != null && job != null)
                 ? ClinicalMatchingEngine.calculateJobMatch(candidate, candIsStudent, job)
-                : app.getMatchScore();
+                : 0;
         FacilityProfile facility = (job != null && job.getFacilityId() != null)
                 ? facilityProfileRepository.findById(job.getFacilityId()).orElse(null)
                 : null;
@@ -572,7 +601,7 @@ public class FacilityJobManagementService {
         boolean candIsStudent = user != null && "STUDENT".equalsIgnoreCase(user.getCandidateLevel());
         int canonicalShiftScore = (candidate != null && shift != null)
                 ? ClinicalMatchingEngine.calculateShiftMatch(candidate, candIsStudent, shift, shiftFacility)
-                : 50;
+                : 0;
 
         return JobApplicationDto.builder()
                 .id(claim.getId())
@@ -613,6 +642,12 @@ public class FacilityJobManagementService {
                 .hospitalReview(claim.getHospitalReview())
                 .ratingTags(claim.getRatingTags())
                 .ratedAt(claim.getRatedAt())
+                .candidateRating(claim.getCandidateRating())
+                .candidateReview(claim.getCandidateReview())
+                .candidateRatedAt(claim.getCandidateRatedAt())
+                .reliabilityStrikePoints(claim.getReliabilityStrikePoints())
+                .claimExpiresAt(claim.getClaimExpiresAt())
+                .timesheetSubmittedAt(claim.getTimesheetSubmittedAt())
                 .candidateRatingAvg(candidate != null && candidate.getShiftRatingAvg() != null ? candidate.getShiftRatingAvg().doubleValue() : 0.0)
                 .candidateRatingCount(candidate != null && candidate.getShiftRatingCount() != null ? candidate.getShiftRatingCount() : 0)
                 .completedShiftsCount(candidate != null && candidate.getCompletedShiftsCount() != null ? candidate.getCompletedShiftsCount() : 0)

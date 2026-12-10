@@ -37,7 +37,7 @@ public class JobApplication {
 
     @Builder.Default
     @Column(name = "match_score", nullable = false)
-    private int matchScore = 75;
+    private int matchScore = 0;
 
     @Column(name = "withdrawal_reason")
     private String withdrawalReason;
@@ -47,6 +47,9 @@ public class JobApplication {
 
     @Column(name = "interview_location_or_link")
     private String interviewLocationOrLink;
+
+    @Column(name = "resubmitted_at")
+    private Instant resubmittedAt;
 
     @CreationTimestamp
     @Column(name = "applied_at", nullable = false, updatable = false)

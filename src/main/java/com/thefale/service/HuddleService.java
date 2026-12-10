@@ -410,6 +410,8 @@ public class HuddleService {
                 || "Update".equalsIgnoreCase(p.getType())
                 || "Event".equalsIgnoreCase(p.getType());
 
+        HuddlePost originalRepost = p.getRepostOf() == null ? null : huddlePostRepository.findById(p.getRepostOf()).orElse(null);
+        boolean originalAnonymous = originalRepost != null && Boolean.TRUE.equals(originalRepost.getIsAnonymous());
         return HuddlePostDto.builder()
                 .id(p.getId())
                 .authorId(p.getAuthorId())
@@ -432,6 +434,10 @@ public class HuddleService {
                 .isMentor(isMentor)
                 .mentorYrs(mentorYrs)
                 .isHospital(isHospital)
+                .repostOf(p.getRepostOf())
+                .repostNote(p.getRepostNote())
+                .repostOriginalAuthorName(originalRepost == null ? null : originalAnonymous ? "Anonymous Clinician" : resolveAuthorName(originalRepost.getAuthorId()))
+                .repostOriginalAuthorRole(originalRepost == null ? null : originalAnonymous ? "Verified Clinician" : resolveAuthorRole(originalRepost.getAuthorId()))
                 .build();
     }
 

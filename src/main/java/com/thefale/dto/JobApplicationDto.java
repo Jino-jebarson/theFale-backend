@@ -63,6 +63,12 @@ public class JobApplicationDto {
     private String hospitalReview;
     private String ratingTags;
     private java.time.Instant ratedAt;
+    private Integer candidateRating;
+    private String candidateReview;
+    private java.time.Instant candidateRatedAt;
+    private Integer reliabilityStrikePoints;
+    private java.time.Instant claimExpiresAt;
+    private java.time.Instant timesheetSubmittedAt;
     private Double candidateRatingAvg;
     private Integer candidateRatingCount;
     private Integer completedShiftsCount;

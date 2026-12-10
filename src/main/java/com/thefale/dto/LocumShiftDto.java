@@ -52,6 +52,9 @@ public class LocumShiftDto {
 
     private boolean autoApproved;
 
+    private Instant benchPriorityUntil;
+    private boolean candidateBenchAccess;
+
     @JsonProperty("hasClaimed")
     private boolean hasClaimed;
 

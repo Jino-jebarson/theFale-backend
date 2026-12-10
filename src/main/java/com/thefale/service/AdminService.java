@@ -537,7 +537,7 @@ public class AdminService {
                     boolean candIsStudent = candidateUser != null && "STUDENT".equalsIgnoreCase(candidateUser.getCandidateLevel());
                     int canonicalScore = (candidate != null && job != null)
                             ? ClinicalMatchingEngine.calculateJobMatch(candidate, candIsStudent, job)
-                            : app.getMatchScore();
+                            : 0;
 
                     return JobApplicationDto.builder()
                             .id(app.getId())
@@ -983,6 +983,7 @@ public class AdminService {
                 facility.setFirstShiftApproved(true); facilityProfileRepository.save(facility);
             });
             locumShiftRepository.save(shift);
+            shiftManagementService.beginBenchPriorityWindow(shift);
 
             FacilityProfile facility = facilityProfileRepository.findById(shift.getFacilityId()).orElse(null);
             if (facility != null) {
@@ -1059,7 +1060,7 @@ public class AdminService {
                     boolean candIsStudent = candUser != null && "STUDENT".equalsIgnoreCase(candUser.getCandidateLevel());
                     int shiftMatch = (candidate != null && shift != null)
                             ? ClinicalMatchingEngine.calculateShiftMatch(candidate, candIsStudent, shift, facility)
-                            : 50;
+                            : 0;
 
                     return ShiftClaimDto.builder()
                             .id(c.getId())
@@ -1188,7 +1189,11 @@ public class AdminService {
                         .build());
             });
             walletTransactionRepository.findByClaimIdAndType(claim.getId(), "disbursement").ifPresent(record -> {
-                record.setStatus("Refunded"); record.setSubtitle("Settlement cancelled by dispute refund. See linked refund record."); walletTransactionRepository.save(record);
+                record.setStatus("Refunded");
+                record.setPayoutLifecycleStatus("REVERSED");
+                record.setPayoutUpdatedAt(Instant.now());
+                record.setSubtitle("Settlement cancelled by dispute refund. See linked refund record.");
+                walletTransactionRepository.save(record);
             });
             // Remove the refunded opening rather than publishing an unfunded replacement slot.
             shift.setFacilityFeeAmount(ShiftCharges.zero(shift.getFacilityFeeAmount()).subtract(scheduledFacFee).max(BigDecimal.ZERO));
@@ -1347,6 +1352,8 @@ public class AdminService {
         boolean confirm = "SHORTLIST".equalsIgnoreCase(request.getAction()) || "APPROVE".equalsIgnoreCase(request.getAction());
         if (confirm) {
             if (!java.util.Set.of("CLAIMED", "CLAIM_PENDING_ADMIN").contains(claim.getStatus())) throw new BadRequestException("Claim is already processed.");
+            if (claim.getClaimExpiresAt() != null && !claim.getClaimExpiresAt().isAfter(java.time.Instant.now()))
+                throw new BadRequestException("This shift request expired before review. Ask the candidate to claim an available shift again.");
             claim.setStatus("CLAIMED");
             shiftClaimRepository.save(claim);
         } else {

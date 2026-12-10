@@ -68,6 +68,7 @@ public class CandidateProfileUpdateRequest {
     private Boolean openToWork;
     private Boolean relocate;
     private List<String> preferredCities;
+    private List<String> weeklyAvailability;
     private List<String> skills;
     private List<String> languages;
 }

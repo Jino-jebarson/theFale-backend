@@ -12,6 +12,8 @@ import java.util.UUID;
 @Repository
 public interface HuddlePostRepository extends JpaRepository<HuddlePost, UUID> {
 
+    long countByAuthorIdAndStatusAndDeletedAtIsNull(UUID authorId, String status);
+
     @Query("SELECT p FROM HuddlePost p WHERE p.status = 'LIVE' AND (:field = 'All' OR LOWER(p.field) = LOWER(:field)) AND p.deletedAt IS NULL ORDER BY p.isPinned DESC, p.createdAt DESC")
     List<HuddlePost> findLivePostsByField(@Param("field") String field);
 

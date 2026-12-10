@@ -68,6 +68,12 @@ public class LocumShift {
     @Column(columnDefinition = "TEXT")
     private String description;
 
+    @Column(name = "bench_priority_until")
+    private Instant benchPriorityUntil;
+
+    @Column(name = "bench_priority_released_at")
+    private Instant benchPriorityReleasedAt;
+
     @Builder.Default
     @Column(name = "facility_fee_percent", nullable = false, precision = 5, scale = 2)
     private BigDecimal facilityFeePercent = BigDecimal.ZERO;

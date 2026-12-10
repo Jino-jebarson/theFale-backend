@@ -48,4 +48,18 @@ public interface ShiftClaimRepository extends JpaRepository<ShiftClaim, UUID> {
     List<ShiftClaim> findByStatus(String status);
 
     List<ShiftClaim> findByStatusOrderByClaimedAtDesc(String status);
+
+    List<ShiftClaim> findByStatusAndClaimExpiresAtBefore(String status, java.time.Instant deadline);
+
+    List<ShiftClaim> findByStatusAndTimesheetSubmittedAtBefore(String status, java.time.Instant deadline);
+
+    List<ShiftClaim> findByStatusAndNoShowAtIsNull(String status);
+
+    List<ShiftClaim> findBySelfieCapturedAtBeforeAndCheckInSelfieIsNotNull(java.time.Instant deadline);
+
+    @Query("SELECT c.candidateId FROM ShiftClaim c JOIN LocumShift s ON s.id = c.shiftId WHERE s.facilityId = :facilityId AND c.status = 'COMPLETED' GROUP BY c.candidateId ORDER BY COUNT(c.id) DESC")
+    List<UUID> findCompletedCandidateIdsByFacility(@Param("facilityId") UUID facilityId);
+
+    @Query("SELECT COUNT(c) FROM ShiftClaim c JOIN LocumShift s ON s.id = c.shiftId WHERE s.facilityId = :facilityId AND c.candidateId = :candidateId AND c.status = 'COMPLETED'")
+    long countCompletedClaimsByFacilityAndCandidate(@Param("facilityId") UUID facilityId, @Param("candidateId") UUID candidateId);
 }

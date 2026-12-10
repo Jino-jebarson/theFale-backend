@@ -34,5 +34,6 @@ public interface LocumShiftRepository extends JpaRepository<LocumShift, UUID> {
     Optional<LocumShift> findByIdWithLock(@Param("id") UUID id);
 
     List<LocumShift> findByStatus(String status);
+    List<LocumShift> findByStatusAndBenchPriorityUntilBeforeAndBenchPriorityReleasedAtIsNull(String status, java.time.Instant deadline);
     long countByStatus(String status);
 }

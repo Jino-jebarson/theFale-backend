@@ -46,6 +46,7 @@ class ShiftFlowServiceTest {
     @Mock private NotificationRepository notificationRepository;
     @Mock private AuditLogService auditLogService;
     @Mock private ReferralService referralService;
+    @Mock private FacilityShiftBenchService facilityShiftBenchService;
 
     // Additional mocks for AdminService
     @Mock private JobPostingRepository jobPostingRepository;
@@ -93,7 +94,8 @@ class ShiftFlowServiceTest {
                 hospitalBankAccountRepository,
                 platformSettingRepository,
                 notificationRepository,
-                auditLogService
+                auditLogService,
+                facilityShiftBenchService
         );
 
         shiftClaimService = new ShiftClaimService(
@@ -108,7 +110,8 @@ class ShiftFlowServiceTest {
                 userRepository,
                 auditLogService,
                 candidateDocumentRepository,
-                referralService
+                referralService,
+                facilityShiftBenchService
         );
 
         adminService = new AdminService(

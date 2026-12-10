@@ -66,6 +66,34 @@ public class WalletTransaction {
     @Column(name = "destination_snapshot", length = 255) private String destinationSnapshot;
     @Column(name = "bank_disbursed_at") private Instant bankDisbursedAt;
 
+    /** Provider-neutral payout lifecycle fields. These remain null for non-payout wallet transactions. */
+    @Column(name = "payout_lifecycle_status", length = 20)
+    private String payoutLifecycleStatus; // QUEUED, PROCESSING, PAID, FAILED, ON_HOLD, REVERSED
+
+    @Column(name = "candidate_id")
+    private UUID candidateId;
+
+    @Column(name = "candidate_amount_paise")
+    private Long candidateAmountPaise;
+
+    @Column(name = "payout_provider", length = 40)
+    private String payoutProvider; // MANUAL today; a configured PG identifier later
+
+    @Column(name = "provider_reference", length = 100)
+    private String providerReference;
+
+    @Column(name = "payout_batch_id")
+    private UUID payoutBatchId;
+
+    @Column(name = "payout_idempotency_key", length = 100)
+    private String payoutIdempotencyKey;
+
+    @Column(name = "payout_failure_reason", columnDefinition = "TEXT")
+    private String payoutFailureReason;
+
+    @Column(name = "payout_updated_at")
+    private Instant payoutUpdatedAt;
+
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;

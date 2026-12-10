@@ -13,6 +13,7 @@ import com.thefale.repository.*;
 import com.thefale.security.CustomUserPrincipal;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -34,7 +35,7 @@ public class ShiftClaimService {
 
     private static final SecureRandom PIN_RANDOM = new SecureRandom();
     private static final Set<String> NON_FINAL_REOPEN_STATUSES = Set.of(
-            "CANCELLED", "WITHDRAWN", "REJECTED", "SLOT_FILLED", "NO_SHOW"
+            "CANCELLED", "WITHDRAWN", "REJECTED", "SLOT_FILLED", "NO_SHOW", "EXPIRED"
     );
 
     private final LocumShiftRepository locumShiftRepository;
@@ -49,6 +50,7 @@ public class ShiftClaimService {
     private final AuditLogService auditLogService;
     private final CandidateDocumentRepository candidateDocumentRepository;
     private final ReferralService referralService;
+    private final FacilityShiftBenchService facilityShiftBenchService;
 
     @Transactional
     public ShiftClaimDto claimShift(CustomUserPrincipal principal, UUID shiftId) {
@@ -66,14 +68,38 @@ public class ShiftClaimService {
             throw new ForbiddenException("Your council/KYC verification status is " + candidate.getKycStatus() + ". Only VERIFIED clinicians can claim locum shifts.");
         }
 
+        Instant now = Instant.now();
+        if (candidate.getShiftAccessBlockedUntil() != null && candidate.getShiftAccessBlockedUntil().isAfter(now)) {
+            throw new ForbiddenException("Shift claiming is temporarily paused until " + candidate.getShiftAccessBlockedUntil() + " after repeated late cancellations or no-shows.");
+        }
+        long recentStrikePoints = shiftClaimRepository.findByCandidateIdOrderByClaimedAtDesc(candidate.getId()).stream()
+                .filter(c -> c.getReliabilityStrikePoints() != null && c.getReliabilityStrikePoints() > 0)
+                .filter(c -> {
+                    Instant eventAt = c.getNoShowAt() != null ? c.getNoShowAt() : c.getCancelledAt();
+                    return eventAt != null && !eventAt.isBefore(now.minus(30, ChronoUnit.DAYS));
+                })
+                .mapToLong(c -> c.getReliabilityStrikePoints()).sum();
+        if (recentStrikePoints >= 3) {
+            candidate.setShiftAccessBlockedUntil(now.plus(7, ChronoUnit.DAYS));
+            candidateProfileRepository.save(candidate);
+            throw new ForbiddenException("Shift claiming is paused for 7 days because of repeated late cancellations or no-shows.");
+        }
+
         LocumShift shift = locumShiftRepository.findByIdWithLock(shiftId)
                 .orElseThrow(() -> new ResourceNotFoundException("Locum shift not found"));
 
         if (!"OPEN".equalsIgnoreCase(shift.getStatus())) {
             throw new BadRequestException("This shift is no longer open for claims");
         }
-        if (shift.getEndAt() != null && !shift.getEndAt().isAfter(Instant.now())) {
+        if (shift.getBenchPriorityUntil() != null && shift.getBenchPriorityUntil().isAfter(now)
+                && !facilityShiftBenchService.hasActiveBenchAccess(shift.getFacilityId(), candidate.getId())) {
+            throw new ForbiddenException("This shift is in its 15-minute early-access window for clinicians on this facility's bench. It will open to all eligible clinicians when that window ends.");
+        }
+        if (shift.getEndAt() != null && !shift.getEndAt().isAfter(now)) {
             throw new BadRequestException("This shift's duty window has already ended and can no longer be claimed.");
+        }
+        if (shift.getStartAt() == null || !shift.getStartAt().isAfter(now.plus(2, ChronoUnit.HOURS))) {
+            throw new BadRequestException("This shift is within its 2-hour confirmation cutoff and can no longer be claimed.");
         }
         if (shift.getSlotsClaimed() >= shift.getOpenings()) {
             throw new BadRequestException("All slots for this shift have already been claimed");
@@ -89,7 +115,7 @@ public class ShiftClaimService {
             if ("SLOT_FILLED".equalsIgnoreCase(existing.getStatus())) {
                 throw new BadRequestException("All openings for this shift have been filled.");
             }
-            if (!"CANCELLED".equalsIgnoreCase(existing.getStatus()) && !"WITHDRAWN".equalsIgnoreCase(existing.getStatus())) {
+            if (!"CANCELLED".equalsIgnoreCase(existing.getStatus()) && !"WITHDRAWN".equalsIgnoreCase(existing.getStatus()) && !"EXPIRED".equalsIgnoreCase(existing.getStatus())) {
                 throw new ConflictException("You have already claimed a slot for this shift");
             }
         }
@@ -127,6 +153,8 @@ public class ShiftClaimService {
         String payoutSlipRef = "PAY-2026-FALE-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
 
         ShiftClaim claim;
+        Instant requestExpiry = shift.getStartAt().minus(2, ChronoUnit.HOURS).isBefore(now.plus(2, ChronoUnit.HOURS))
+                ? shift.getStartAt().minus(2, ChronoUnit.HOURS) : now.plus(2, ChronoUnit.HOURS);
         if (existingClaimOpt.isPresent()) {
             claim = existingClaimOpt.get();
             claim.setStatus("CLAIMED");
@@ -142,6 +170,10 @@ public class ShiftClaimService {
             claim.setDisputedAt(null);
             claim.setDisputedBy(null);
             claim.setCancelledAt(null);
+            claim.setClaimExpiresAt(requestExpiry);
+            claim.setTimesheetSubmittedAt(null);
+            claim.setNoShowAt(null);
+            claim.setReliabilityStrikePoints(0);
             claim.setCheckedInAt(null);
             claim.setCompletedAt(null);
         } else {
@@ -156,6 +188,7 @@ public class ShiftClaimService {
                     .netAmount(netAmount)
                     .payoutStatus("IN_ESCROW")
                     .payoutSlipRef(payoutSlipRef)
+                    .claimExpiresAt(requestExpiry)
                     .build();
         }
 
@@ -211,11 +244,11 @@ public class ShiftClaimService {
                 .orElseThrow(() -> new ResourceNotFoundException("Locum shift not found"));
 
         Instant now = Instant.now();
-        if (shift.getStartAt() != null && now.isBefore(shift.getStartAt().minus(2, ChronoUnit.HOURS))) {
-            throw new BadRequestException("Check-in opens 2 hours before the scheduled shift start time.");
+        if (shift.getStartAt() != null && now.isBefore(shift.getStartAt().minus(1, ChronoUnit.HOURS))) {
+            throw new BadRequestException("Check-in opens 1 hour before the scheduled shift start time.");
         }
-        if (shift.getEndAt() != null && now.isAfter(shift.getEndAt().plus(2, ChronoUnit.HOURS))) {
-            throw new BadRequestException("The check-in window for this shift has closed.");
+        if (shift.getStartAt() != null && now.isAfter(shift.getStartAt().plus(1, ChronoUnit.HOURS))) {
+            throw new BadRequestException("Check-in is only available until 1 hour after the scheduled start. Contact the hospital if you were delayed.");
         }
 
         validateAttendance(claim, request, now);
@@ -256,8 +289,9 @@ public class ShiftClaimService {
         LocumShift shift = locumShiftRepository.findByIdWithLock(claim.getShiftId())
                 .orElseThrow(() -> new ResourceNotFoundException("Shift not found"));
 
+        boolean isSystem = principal == null;
         boolean isAdmin = principal != null && principal.isAdmin();
-        boolean isFacility = principal != null && (principal.isFacility() || isAdmin);
+        boolean isFacility = isSystem || (principal != null && (principal.isFacility() || isAdmin));
         int scheduledHours = shift.getHours() > 0 ? shift.getHours() : 8;
         int hoursClaimed = (request != null && request.getActualHours() != null && request.getActualHours() > 0)
                 ? request.getActualHours()
@@ -276,9 +310,17 @@ public class ShiftClaimService {
             if (!"CHECKED_IN".equalsIgnoreCase(claim.getStatus()) && !"IN_PROGRESS".equalsIgnoreCase(claim.getStatus())) {
                 throw new BadRequestException("Please check in with your shift PIN before signing off duty (current status: " + claim.getStatus() + ").");
             }
+            if (claim.getCheckedInAt() != null) {
+                long elapsedMinutes = Math.max(0, ChronoUnit.MINUTES.between(claim.getCheckedInAt(), Instant.now()));
+                long elapsedWholeHours = Math.max(1, (elapsedMinutes + 59) / 60);
+                if (hoursClaimed > elapsedWholeHours) {
+                    throw new BadRequestException("Reported hours cannot exceed the time recorded since check-in (currently up to " + elapsedWholeHours + " hour(s)).");
+                }
+            }
 
             claim.setActualHours(hoursClaimed);
             claim.setStatus("TIMESHEET_SUBMITTED");
+            claim.setTimesheetSubmittedAt(Instant.now());
             ShiftClaim saved = shiftClaimRepository.save(claim);
 
             FacilityProfile facility = facilityProfileRepository.findById(shift.getFacilityId()).orElse(null);
@@ -298,7 +340,7 @@ public class ShiftClaimService {
         }
 
         // Facility / Admin verifying timesheet -> Ownership + state check
-        if (!isAdmin) {
+        if (!isAdmin && !isSystem) {
             FacilityProfile callerFacility = facilityProfileRepository.findByUserId(principal.getId())
                     .orElseThrow(() -> new ForbiddenException("Facility profile not found"));
             if (!callerFacility.getId().equals(shift.getFacilityId())) {
@@ -433,84 +475,76 @@ public class ShiftClaimService {
             String hosp = facility != null ? facility.getHospitalName() : "Hospital Partner";
             notificationRepository.save(Notification.builder()
                     .userId(candidate.getUserId())
-                    .title("Timesheet Verified — Escrow Auto-Release")
-                    .message(hosp + " approved your duty hours for " + shift.getTitle() + " (" + hoursClaimed + " hrs). Net payout of ₹" + claim.getNetAmount() + " is queued for disbursement.")
+                    .title("Timesheet approved - payout queued")
+                    .message(hosp + " approved your duty hours for " + shift.getTitle() + " (" + hoursClaimed + " hrs). Net payout of ₹" + claim.getNetAmount() + " is awaiting transfer processing.")
                     .type("PAYOUT")
                     .actionUrl("/earnings")
                     .read(false)
                     .build());
         }
 
-        auditLogService.logEvent(principal.getId(), "SHIFT_COMPLETED_TDS_VERIFIED", "ShiftClaim", saved.getId().toString(), null);
+        if (principal != null) auditLogService.logEvent(principal.getId(), "SHIFT_COMPLETED_TDS_VERIFIED", "ShiftClaim", saved.getId().toString(), null);
         return mapClaimToDto(saved, shift, facility);
     }
 
     @Transactional
     public ShiftClaimDto rateShiftClaim(CustomUserPrincipal principal, UUID claimId, RateShiftClaimRequest request) {
-        FacilityProfile facility = facilityProfileRepository.findByUserId(principal.getId())
-                .orElseThrow(() -> new ForbiddenException("Facility profile not found"));
-
         ShiftClaim claim = shiftClaimRepository.findByIdWithLock(claimId)
                 .orElseThrow(() -> new ResourceNotFoundException("Shift claim not found"));
-
         LocumShift shift = locumShiftRepository.findById(claim.getShiftId())
                 .orElseThrow(() -> new ResourceNotFoundException("Shift not found"));
-
-        if (!shift.getFacilityId().equals(facility.getId())) {
-            throw new ForbiddenException("Unauthorized to rate a shift belonging to another facility");
-        }
-
         if (!"COMPLETED".equalsIgnoreCase(claim.getStatus())) {
-            throw new BadRequestException("You can only rate clinicians after the shift is completed and timesheet is verified.");
+            throw new BadRequestException("You can rate the other party after the shift is completed and the timesheet is verified.");
         }
-
-        if (claim.getHospitalRating() != null) {
-            throw new BadRequestException("You have already submitted a rating for this completed shift.");
-        }
-
         int rating = request.getRating();
         String review = request.getReview() != null ? request.getReview().trim() : "";
-        if (rating <= 2 && review.isBlank()) {
-            throw new BadRequestException("Please provide brief feedback explaining why the rating is 2 stars or below.");
-        }
-
+        if (rating <= 2 && review.isBlank()) throw new BadRequestException("Add a short explanation when submitting a rating of 2 stars or below.");
         String tags = request.getTags() != null && !request.getTags().isEmpty()
-                ? request.getTags().stream().map(String::trim).filter(s -> !s.isEmpty()).collect(Collectors.joining(", "))
-                : null;
+                ? request.getTags().stream().map(String::trim).filter(s -> !s.isEmpty()).collect(Collectors.joining(", ")) : null;
 
-        claim.setHospitalRating(rating);
-        claim.setHospitalReview(review.isBlank() ? null : review);
-        claim.setRatingTags(tags);
-        claim.setRatedAt(Instant.now());
-        ShiftClaim saved = shiftClaimRepository.save(claim);
-
-        // Recompute candidate aggregate ratings
-        CandidateProfile candidate = candidateProfileRepository.findById(claim.getCandidateId()).orElse(null);
-        if (candidate != null) {
-            List<ShiftClaim> rated = shiftClaimRepository.findRatedClaimsByCandidate(candidate.getId());
-            int count = rated.size();
-            double sum = rated.stream().mapToInt(c -> c.getHospitalRating() != null ? c.getHospitalRating() : 0).sum();
-            BigDecimal avg = count > 0
-                    ? BigDecimal.valueOf(sum).divide(BigDecimal.valueOf(count), 2, RoundingMode.HALF_UP)
-                    : BigDecimal.ZERO;
-            candidate.setShiftRatingCount(count);
-            candidate.setShiftRatingAvg(avg);
-            candidateProfileRepository.save(candidate);
-
-            notificationRepository.save(Notification.builder()
-                    .userId(candidate.getUserId())
-                    .title("New Hospital Shift Rating: " + rating + "★")
-                    .message(facility.getHospitalName() + " rated your " + shift.getTitle() + " duty " + rating + "/5 stars. High ratings boost your shift match rank & priority alerts.")
-                    .type("SHIFT")
-                    .actionUrl("/profile")
-                    .read(false)
-                    .build());
+        if (principal.isFacility()) {
+            FacilityProfile facility = facilityProfileRepository.findByUserId(principal.getId())
+                    .orElseThrow(() -> new ForbiddenException("Facility profile not found"));
+            if (!shift.getFacilityId().equals(facility.getId())) throw new ForbiddenException("Unauthorized to rate a shift belonging to another facility");
+            if (claim.getHospitalRating() != null) throw new BadRequestException("You have already rated this clinician for this shift.");
+            claim.setHospitalRating(rating);
+            claim.setHospitalReview(review.isBlank() ? null : review);
+            claim.setRatingTags(tags);
+            claim.setRatedAt(Instant.now());
+            ShiftClaim saved = shiftClaimRepository.save(claim);
+            CandidateProfile candidate = candidateProfileRepository.findById(claim.getCandidateId()).orElse(null);
+            if (candidate != null) {
+                List<ShiftClaim> rated = shiftClaimRepository.findRatedClaimsByCandidate(candidate.getId());
+                int count = rated.size();
+                double sum = rated.stream().mapToInt(c -> c.getHospitalRating() != null ? c.getHospitalRating() : 0).sum();
+                candidate.setShiftRatingCount(count);
+                candidate.setShiftRatingAvg(count > 0 ? BigDecimal.valueOf(sum).divide(BigDecimal.valueOf(count), 2, RoundingMode.HALF_UP) : BigDecimal.ZERO);
+                candidateProfileRepository.save(candidate);
+                notificationRepository.save(Notification.builder().userId(candidate.getUserId())
+                        .title("Hospital left feedback for your shift")
+                        .message(facility.getHospitalName() + " rated your " + shift.getTitle() + " duty " + rating + "/5.")
+                        .type("SHIFT").actionUrl("/profile").read(false).build());
+            }
+            auditLogService.logEvent(principal.getId(), "SHIFT_CLINICIAN_RATED", "ShiftClaim", saved.getId().toString(), null);
+            return mapClaimToDto(saved, shift, facility);
         }
 
-        auditLogService.logEvent(principal.getId(), "SHIFT_CLINICIAN_RATED", "ShiftClaim", saved.getId().toString(), null);
+        CandidateProfile candidate = candidateProfileRepository.findByUserId(principal.getId())
+                .orElseThrow(() -> new ForbiddenException("Candidate profile not found"));
+        if (!claim.getCandidateId().equals(candidate.getId())) throw new ForbiddenException("You can only rate a hospital for your own completed shift.");
+        if (claim.getCandidateRating() != null) throw new BadRequestException("You have already rated this hospital for this shift.");
+        claim.setCandidateRating(rating);
+        claim.setCandidateReview(review.isBlank() ? null : review);
+        claim.setCandidateRatedAt(Instant.now());
+        ShiftClaim saved = shiftClaimRepository.save(claim);
+        FacilityProfile facility = facilityProfileRepository.findById(shift.getFacilityId()).orElse(null);
+        if (facility != null) notificationRepository.save(Notification.builder().userId(facility.getUserId())
+                .title("Clinician left feedback for a completed shift")
+                .message(candidate.getName() + " rated the shift at " + shift.getTitle() + " " + rating + "/5.")
+                .type("SHIFT").actionUrl("/employer/applicants").read(false).build());
+        auditLogService.logEvent(principal.getId(), "SHIFT_HOSPITAL_RATED", "ShiftClaim", saved.getId().toString(), null);
         return mapClaimToDto(saved, shift, facility);
     }
-
     @Transactional
     public ShiftClaimDto disputeShift(CustomUserPrincipal principal, UUID claimId, String reason) {
         ShiftClaim claim = shiftClaimRepository.findByIdWithLock(claimId)
@@ -606,9 +640,17 @@ public class ShiftClaimService {
 
         claim.setStatus("CANCELLED");
         claim.setCancelledAt(Instant.now());
+        int strikePoints = 0;
+        if (shift != null && shift.getStartAt() != null) {
+            long hoursUntilStart = ChronoUnit.HOURS.between(Instant.now(), shift.getStartAt());
+            if (hoursUntilStart < 4) strikePoints = 2;
+            else if (hoursUntilStart < 24) strikePoints = 1;
+        }
+        claim.setReliabilityStrikePoints(strikePoints);
         claim.setPayoutStatus("REFUNDED");
         claim.setCheckInPin(null);
         shiftClaimRepository.save(claim);
+        candidateProfileRepository.findById(candidate.getId()).ifPresent(this::applyReliabilityPolicy);
 
         // Reopen shift slot cleanly (keep shift-level escrow locked so the reopened opening stays funded!)
         if (shift != null && Set.of("OPEN", "FILLED").contains(shift.getStatus().toUpperCase())) {
@@ -636,6 +678,92 @@ public class ShiftClaimService {
         auditLogService.logEvent(principal.getId(), "SHIFT_CLAIM_CANCELLED", "ShiftClaim", claim.getId().toString(), null);
     }
 
+    /** Apply the rolling 30-day reliability policy after a late cancellation or no-show. */
+    @Transactional
+    public void applyReliabilityPolicy(CandidateProfile candidate) {
+        Instant now = Instant.now();
+        long points = shiftClaimRepository.findByCandidateIdOrderByClaimedAtDesc(candidate.getId()).stream()
+                .filter(c -> c.getReliabilityStrikePoints() != null && c.getReliabilityStrikePoints() > 0)
+                .filter(c -> {
+                    Instant eventAt = c.getNoShowAt() != null ? c.getNoShowAt() : c.getCancelledAt();
+                    return eventAt != null && !eventAt.isBefore(now.minus(30, ChronoUnit.DAYS));
+                })
+                .mapToLong(ShiftClaim::getReliabilityStrikePoints).sum();
+        if (points >= 3) {
+            candidate.setShiftAccessBlockedUntil(now.plus(7, ChronoUnit.DAYS));
+            candidateProfileRepository.save(candidate);
+            notificationRepository.save(Notification.builder()
+                    .userId(candidate.getUserId())
+                    .title("Shift access paused temporarily")
+                    .message("Repeated late cancellations or no-shows were recorded in the last 30 days. Shift claims are paused for 7 days. Contact support if an emergency affected your attendance.")
+                    .type("SHIFT")
+                    .actionUrl("/shifts")
+                    .read(false)
+                    .build());
+        }
+    }
+
+    /** Periodic policy jobs: expire stale requests, mark unattended duties, auto-approve untouched timesheets, and remove old selfie data. */
+    @Scheduled(fixedDelay = 60_000)
+    @Transactional
+    public void processShiftLifecycleDeadlines() {
+        Instant now = Instant.now();
+        for (String status : List.of("CLAIMED", "CLAIM_PENDING_ADMIN")) {
+            for (ShiftClaim claim : shiftClaimRepository.findByStatusAndClaimExpiresAtBefore(status, now)) {
+                claim.setStatus("EXPIRED");
+                claim.setCancelledAt(now);
+                claim.setPayoutStatus("REFUNDED");
+                shiftClaimRepository.save(claim);
+                locumShiftRepository.findById(claim.getShiftId()).ifPresent(shift ->
+                        candidateProfileRepository.findById(claim.getCandidateId()).ifPresent(candidate ->
+                                notificationRepository.save(Notification.builder()
+                                        .userId(candidate.getUserId())
+                                        .title("Shift request expired: " + shift.getTitle())
+                                        .message("The hospital did not confirm this request before the confirmation deadline. You can claim another open shift.")
+                                        .type("SHIFT")
+                                        .actionUrl("/shifts")
+                                        .read(false)
+                                        .build())));
+            }
+        }
+
+        for (ShiftClaim claim : shiftClaimRepository.findByStatusAndNoShowAtIsNull("CONFIRMED")) {
+            LocumShift shift = locumShiftRepository.findByIdWithLock(claim.getShiftId()).orElse(null);
+            if (shift == null || shift.getStartAt() == null || now.isBefore(shift.getStartAt().plus(1, ChronoUnit.HOURS))) continue;
+            claim.setStatus("NO_SHOW");
+            claim.setNoShowAt(now);
+            claim.setReliabilityStrikePoints(2);
+            claim.setPayoutStatus("REFUNDED");
+            claim.setCheckInPin(null);
+            claim.setCheckInQrToken(null);
+            shiftClaimRepository.save(claim);
+            long occupied = shiftClaimRepository.findByShiftId(shift.getId()).stream().filter(ShiftRules::reservesSlot).count();
+            shift.setSlotsClaimed((int) occupied);
+            if (occupied < shift.getOpenings() && "FILLED".equalsIgnoreCase(shift.getStatus())) shift.setStatus("OPEN");
+            locumShiftRepository.save(shift);
+            candidateProfileRepository.findById(claim.getCandidateId()).ifPresent(candidate -> {
+                applyReliabilityPolicy(candidate);
+                notificationRepository.save(Notification.builder().userId(candidate.getUserId())
+                        .title("Shift marked as no-show: " + shift.getTitle())
+                        .message("No check-in was recorded within one hour of the scheduled start. If an emergency prevented attendance, contact support to request a review.")
+                        .type("SHIFT").actionUrl("/shifts").read(false).build());
+            });
+        }
+
+        for (ShiftClaim claim : shiftClaimRepository.findByStatusAndTimesheetSubmittedAtBefore("TIMESHEET_SUBMITTED", now.minus(24, ChronoUnit.HOURS))) {
+            try {
+                completeShift(null, claim.getId(), null);
+            } catch (Exception ex) {
+                log.warn("Could not auto-approve stale shift timesheet {}: {}", claim.getId(), ex.getMessage());
+            }
+        }
+
+        for (ShiftClaim claim : shiftClaimRepository.findBySelfieCapturedAtBeforeAndCheckInSelfieIsNotNull(now.minus(90, ChronoUnit.DAYS))) {
+            claim.setCheckInSelfie(null);
+            shiftClaimRepository.save(claim);
+        }
+    }
+
     @Transactional(readOnly = true)
     public ShiftClaimDto getClaimForPayoutSlip(CustomUserPrincipal principal, UUID claimId) {
         CandidateProfile candidate = candidateProfileRepository.findByUserId(principal.getId())
@@ -649,7 +777,14 @@ public class ShiftClaimService {
             throw new BadRequestException("A payout advice is available only after the hospital approves the timesheet.");
         LocumShift shift = locumShiftRepository.findById(claim.getShiftId()).orElse(null);
         FacilityProfile facility = shift != null ? facilityProfileRepository.findById(shift.getFacilityId()).orElse(null) : null;
-        return mapClaimToDto(claim, shift, facility);
+        ShiftClaimDto dto = mapClaimToDto(claim, shift, facility);
+        walletTransactionRepository.findByClaimIdAndType(claim.getId(), "disbursement").ifPresent(record -> {
+            dto.setPayoutLifecycleStatus(record.getPayoutLifecycleStatus());
+            dto.setPayoutProvider(record.getPayoutProvider());
+            dto.setProviderReference(record.getProviderReference());
+            dto.setPayoutFailureReason(record.getPayoutFailureReason());
+        });
+        return dto;
     }
 
     @Transactional(readOnly = true)
@@ -657,11 +792,24 @@ public class ShiftClaimService {
         CandidateProfile candidate = candidateProfileRepository.findByUserId(principal.getId())
                 .orElseThrow(() -> new ResourceNotFoundException("Candidate profile not found"));
 
-        return shiftClaimRepository.findByCandidateIdOrderByClaimedAtDesc(candidate.getId()).stream()
+        List<ShiftClaim> claims = shiftClaimRepository.findByCandidateIdOrderByClaimedAtDesc(candidate.getId());
+        if (claims.isEmpty()) return List.of();
+        Set<UUID> claimIds = claims.stream().map(ShiftClaim::getId).collect(Collectors.toSet());
+        var payoutRecords = walletTransactionRepository.findByClaimIdInAndType(claimIds, "disbursement").stream()
+                .collect(Collectors.toMap(WalletTransaction::getClaimId, record -> record));
+        return claims.stream()
                 .map(claim -> {
                     LocumShift shift = locumShiftRepository.findById(claim.getShiftId()).orElse(null);
                     FacilityProfile facility = shift != null ? facilityProfileRepository.findById(shift.getFacilityId()).orElse(null) : null;
-                    return mapClaimToDto(claim, shift, facility);
+                    ShiftClaimDto dto = mapClaimToDto(claim, shift, facility);
+                    WalletTransaction payout = payoutRecords.get(claim.getId());
+                    if (payout != null) {
+                        dto.setPayoutLifecycleStatus(payout.getPayoutLifecycleStatus());
+                        dto.setPayoutProvider(payout.getPayoutProvider());
+                        dto.setProviderReference(payout.getProviderReference());
+                        dto.setPayoutFailureReason(payout.getPayoutFailureReason());
+                    }
+                    return dto;
                 })
                 .collect(Collectors.toList());
     }
@@ -765,6 +913,13 @@ public class ShiftClaimService {
                 .ratingTags(c.getRatingTags())
                 .ratedAt(c.getRatedAt())
                 .claimedAt(c.getClaimedAt())
+                .claimExpiresAt(c.getClaimExpiresAt())
+                .timesheetSubmittedAt(c.getTimesheetSubmittedAt())
+                .candidateRating(c.getCandidateRating())
+                .candidateReview(c.getCandidateReview())
+                .candidateRatedAt(c.getCandidateRatedAt())
+                .candidateHasRated(c.getCandidateRating() != null)
+                .reliabilityStrikePoints(c.getReliabilityStrikePoints() != null ? c.getReliabilityStrikePoints() : 0)
                 .checkedInAt(c.getCheckedInAt())
                 .completedAt(c.getCompletedAt())
                 .candidateName(c.getPayoutCandidateName() != null ? c.getPayoutCandidateName() : cand != null ? cand.getName() : "Name not recorded")
@@ -777,7 +932,7 @@ public class ShiftClaimService {
                 .candidateRatingAvg(cand != null && cand.getShiftRatingAvg() != null ? cand.getShiftRatingAvg().doubleValue() : 0.0)
                 .candidateRatingCount(cand != null && cand.getShiftRatingCount() != null ? cand.getShiftRatingCount() : 0)
                 .completedShiftsCount(cand != null && cand.getCompletedShiftsCount() != null ? cand.getCompletedShiftsCount() : 0)
-                .matchScore(cand != null && s != null ? ClinicalMatchingEngine.calculateShiftMatch(cand, false, s, f) : 50)
+                .matchScore(cand != null && s != null ? ClinicalMatchingEngine.calculateShiftMatch(cand, false, s, f) : 0)
                 .build();
     }
 

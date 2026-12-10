@@ -3,6 +3,7 @@ package com.thefale.service;
 import com.thefale.dto.JobApplicationDto;
 import com.thefale.dto.JobPostingDto;
 import com.thefale.entity.*;
+import com.thefale.exception.BadRequestException;
 import com.thefale.exception.ConflictException;
 import com.thefale.exception.ForbiddenException;
 import com.thefale.exception.ResourceNotFoundException;
@@ -14,6 +15,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.text.NumberFormat;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -42,6 +44,9 @@ public class JobService {
                 : jobPostingRepository.findOpenPostings(isStudent);
 
         UUID candidateId = getCandidateIdIfPresent(principal);
+        CandidateProfile candidate = candidateId != null
+                ? candidateProfileRepository.findById(candidateId).orElse(null)
+                : null;
 
         Set<UUID> appliedJobIds = candidateId != null
                 ? jobApplicationRepository.findByCandidateIdOrderByAppliedAtDesc(candidateId).stream()
@@ -56,7 +61,14 @@ public class JobService {
                 : Collections.emptySet();
 
         return postings.stream()
-                .map(job -> mapToDto(job, appliedJobIds.contains(job.getId()), savedJobIds.contains(job.getId())))
+                .map(job -> mapToDto(
+                        job,
+                        appliedJobIds.contains(job.getId()),
+                        savedJobIds.contains(job.getId()),
+                        candidate != null
+                                ? ClinicalMatchingEngine.calculateJobMatch(candidate, isStudent, job)
+                                : null
+                ))
                 .collect(Collectors.toList());
     }
 
@@ -64,6 +76,10 @@ public class JobService {
     public JobPostingDto getJobById(CustomUserPrincipal principal, UUID jobId) {
         JobPosting job = jobPostingRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Job posting not found"));
+
+        if (!"OPEN".equalsIgnoreCase(job.getStatus())) {
+            throw new ResourceNotFoundException("Job posting not found");
+        }
 
         boolean isStudent = principal != null && "STUDENT".equalsIgnoreCase(principal.getCandidateLevel());
         if (isStudent && !job.isInternship()) {
@@ -73,8 +89,14 @@ public class JobService {
         UUID candidateId = getCandidateIdIfPresent(principal);
         boolean hasApplied = candidateId != null && jobApplicationRepository.existsByJobIdAndCandidateId(jobId, candidateId);
         boolean isSaved = candidateId != null && savedJobRepository.existsByCandidateIdAndJobId(candidateId, jobId);
+        CandidateProfile candidate = candidateId != null
+                ? candidateProfileRepository.findById(candidateId).orElse(null)
+                : null;
+        Integer matchScore = candidate != null
+                ? ClinicalMatchingEngine.calculateJobMatch(candidate, isStudent, job)
+                : null;
 
-        return mapToDto(job, hasApplied, isSaved);
+        return mapToDto(job, hasApplied, isSaved, matchScore);
     }
 
     @Transactional
@@ -99,36 +121,44 @@ public class JobService {
             throw new ForbiddenException("Healthcare students cannot apply for permanent clinical roles. Please select internship postings.");
         }
 
-        if (jobApplicationRepository.existsByJobIdAndCandidateId(jobId, candidate.getId())) {
+        Optional<JobApplication> existingApplication = jobApplicationRepository.findByJobIdAndCandidateId(jobId, candidate.getId());
+        boolean resubmission = existingApplication
+                .map(application -> "WITHDRAWN".equalsIgnoreCase(application.getStatus()))
+                .orElse(false);
+        if (existingApplication.isPresent() && !resubmission) {
             throw new ConflictException("You have already submitted an application for this position.");
         }
 
         int matchScore = ClinicalMatchingEngine.calculateJobMatch(candidate, isStudent, job);
 
-        JobApplication application = JobApplication.builder()
+        JobApplication application = existingApplication.orElseGet(() -> JobApplication.builder()
                 .jobId(jobId)
                 .candidateId(candidate.getId())
-                .status("UNDER_ADMIN_SCREENING")
-                .matchScore(matchScore)
-                .build();
+                .build());
+        application.setStatus("UNDER_ADMIN_SCREENING");
+        application.setWithdrawalReason(null);
+        application.setMatchScore(matchScore);
+        if (resubmission) {
+            application.setResubmittedAt(Instant.now());
+        }
 
         JobApplication saved = jobApplicationRepository.save(application);
 
         // Audit log
-        auditLogService.logEvent(principal.getId(), "JOB_APPLICATION_SUBMITTED", "JobApplication", saved.getId().toString(), null);
+        auditLogService.logEvent(principal.getId(), resubmission ? "JOB_APPLICATION_RESUBMITTED" : "JOB_APPLICATION_SUBMITTED", "JobApplication", saved.getId().toString(), null);
 
         // Notification for candidate
         Notification notification = Notification.builder()
                 .userId(principal.getId())
                 .title("Application Submitted — Screening in Progress")
-                .message("Your application for " + job.getTitle() + " has arrived at FALE Admin for compliance screening. (Calculated Match: " + matchScore + "%)")
+                .message("Your application for " + job.getTitle() + " has arrived at FALE Admin for compliance screening. Profile compatibility estimate: " + matchScore + "/100. Credential verification is reviewed separately.")
                 .type("APPLICATION")
                 .actionUrl("/applications")
                 .read(false)
                 .build();
         notificationRepository.save(notification);
 
-        return mapApplicationToDto(saved, job);
+        return mapApplicationToDto(saved, job, isStudent);
     }
 
     @Transactional
@@ -161,7 +191,7 @@ public class JobService {
         return jobApplicationRepository.findByCandidateIdOrderByAppliedAtDesc(candidate.getId()).stream()
                 .map(app -> {
                     JobPosting job = jobPostingRepository.findById(app.getJobId()).orElse(null);
-                    return mapApplicationToDto(app, job);
+                    return mapApplicationToDto(app, job, principal.isStudent());
                 })
                 .collect(Collectors.toList());
     }
@@ -178,18 +208,40 @@ public class JobService {
             throw new ForbiddenException("You cannot withdraw an application that does not belong to you.");
         }
 
+        String currentStatus = application.getStatus() == null ? "" : application.getStatus().trim().toUpperCase(Locale.ROOT);
+        Set<String> withdrawableStatuses = Set.of(
+                "PENDING_SCREENING", "PENDING_ADMIN", "UNDER_ADMIN_SCREENING", "PENDING",
+                "NEW", "SUBMITTED", "APPLIED", "SHORTLISTED", "UNDER_REVIEW", "IN_REVIEW"
+        );
+        if (!withdrawableStatuses.contains(currentStatus)) {
+            throw new BadRequestException("This application can no longer be withdrawn. Contact the hospital if you need to discuss its status.");
+        }
+
         application.setStatus("WITHDRAWN");
         application.setWithdrawalReason(reason != null ? reason : "Candidate withdrew application");
         jobApplicationRepository.save(application);
 
+        JobPosting job = jobPostingRepository.findById(application.getJobId()).orElse(null);
+        if (job != null) {
+            facilityProfileRepository.findById(job.getFacilityId()).ifPresent(facility ->
+                    notificationRepository.save(Notification.builder()
+                            .userId(facility.getUserId())
+                            .title("Candidate withdrew an application")
+                            .message("A candidate withdrew their application for " + job.getTitle() + ".")
+                            .type("APPLICATION")
+                            .actionUrl("/employer/applicants")
+                            .read(false)
+                            .build()));
+        }
+
         auditLogService.logEvent(principal.getId(), "JOB_APPLICATION_WITHDRAWN", "JobApplication", applicationId.toString(), null);
     }
 
-    private JobPostingDto mapToDto(JobPosting job, boolean hasApplied, boolean isSaved) {
+    private JobPostingDto mapToDto(JobPosting job, boolean hasApplied, boolean isSaved, Integer matchScore) {
         FacilityProfile facility = facilityProfileRepository.findById(job.getFacilityId()).orElse(null);
         String facilityName = facility != null ? facility.getHospitalName() : "Healthcare Facility";
         String facilityCity = facility != null ? facility.getCity() : job.getCity();
-        String accreditation = facility != null ? facility.getAccreditationLevel() : "NABH Accredited";
+        String accreditation = facility != null ? facility.getAccreditationLevel() : null;
 
         long minPaise = job.getSalaryMin().multiply(BigDecimal.valueOf(100)).longValue();
         long maxPaise = job.getSalaryMax().multiply(BigDecimal.valueOf(100)).longValue();
@@ -203,6 +255,16 @@ public class JobService {
                 .facilityName(facilityName)
                 .facilityCity(facilityCity)
                 .facilityAccreditation(accreditation)
+                .facilityKycStatus(facility != null ? facility.getKycStatus() : null)
+                .facilityAbout(facility != null ? facility.getAbout() : null)
+                .facilityType(facility != null ? facility.getFacilityType() : null)
+                .facilityWebsite(facility != null ? facility.getWebsite() : null)
+                .facilityArea(facility != null ? facility.getArea() : null)
+                .facilityState(facility != null ? facility.getState() : null)
+                .facilityPincode(facility != null ? facility.getPincode() : null)
+                .facilityLogoUrl(facility != null ? facility.getLogoUrl() : null)
+                .facilityBeds(facility != null ? facility.getBeds() : null)
+                .facilityIcuBeds(facility != null ? facility.getIcuBeds() : null)
                 .title(job.getTitle())
                 .department(job.getDepartment())
                 .employmentType(job.getEmploymentType())
@@ -216,6 +278,7 @@ public class JobService {
                 .experienceRequired(job.getExperienceRequired())
                 .qualificationRequired(job.getQualificationRequired())
                 .description(job.getDescription())
+                .matchScore(matchScore)
                 .status(job.getStatus())
                 .postedAt(job.getCreatedAt())
                 .hasApplied(hasApplied)
@@ -223,7 +286,7 @@ public class JobService {
                 .build();
     }
 
-    private JobApplicationDto mapApplicationToDto(JobApplication app, JobPosting job) {
+    private JobApplicationDto mapApplicationToDto(JobApplication app, JobPosting job, boolean isStudent) {
         String jobTitle = job != null ? job.getTitle() : "Healthcare Role";
         String dept = job != null ? job.getDepartment() : "General";
         String city = job != null ? job.getCity() : "India";
@@ -237,12 +300,8 @@ public class JobService {
 
         CandidateProfile candidate = candidateProfileRepository.findById(app.getCandidateId()).orElse(null);
         int canonicalScore = (candidate != null && job != null)
-                ? ClinicalMatchingEngine.calculateJobMatch(
-                        candidate,
-                        candidate.getRegNumber() == null && candidate.getCourse() != null && !candidate.getCourse().isBlank(),
-                        job
-                )
-                : app.getMatchScore();
+                ? ClinicalMatchingEngine.calculateJobMatch(candidate, isStudent, job)
+                : 0;
 
         return JobApplicationDto.builder()
                 .id(app.getId())
@@ -253,7 +312,7 @@ public class JobService {
                 .city(city)
                 .status(app.getStatus())
                 .matchScore(canonicalScore)
-                .appliedAt(app.getAppliedAt())
+                .appliedAt(app.getResubmittedAt() != null ? app.getResubmittedAt() : app.getAppliedAt())
                 .updatedAt(app.getUpdatedAt())
                 .interviewScheduledAt(app.getInterviewScheduledAt())
                 .interviewLocationOrLink(app.getInterviewLocationOrLink())

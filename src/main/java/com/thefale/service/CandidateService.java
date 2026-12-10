@@ -303,6 +303,7 @@ public class CandidateService {
         if (request.getOpenToWork() != null) profile.setOpenToWork(request.getOpenToWork());
         if (request.getRelocate() != null) profile.setRelocate(request.getRelocate());
         if (request.getPreferredCities() != null) profile.setPreferredCities(listToJson(request.getPreferredCities()));
+        if (request.getWeeklyAvailability() != null) profile.setWeeklyAvailability(listToJson(request.getWeeklyAvailability()));
         if (request.getSkills() != null) profile.setSkills(listToJson(request.getSkills()));
         if (request.getLanguages() != null) profile.setLanguages(listToJson(request.getLanguages()));
         if (request.getExperienceHistory() != null) {
@@ -492,6 +493,7 @@ public class CandidateService {
                 .skills(jsonToList(profile.getSkills()))
                 .languages(jsonToList(profile.getLanguages()))
                 .preferredCities(jsonToList(profile.getPreferredCities()))
+                .weeklyAvailability(jsonToList(profile.getWeeklyAvailability()))
                 .openToWork(profile.getOpenToWork())
                 .relocate(profile.getRelocate())
                 .kycStatus(effectiveKycStatus(profile, user))
@@ -502,6 +504,7 @@ public class CandidateService {
                 .shiftRatingAvg(profile.getShiftRatingAvg() != null ? profile.getShiftRatingAvg().doubleValue() : 0.0)
                 .shiftRatingCount(profile.getShiftRatingCount() != null ? profile.getShiftRatingCount() : 0)
                 .completedShiftsCount(profile.getCompletedShiftsCount() != null ? profile.getCompletedShiftsCount() : 0)
+                .shiftAccessBlockedUntil(profile.getShiftAccessBlockedUntil())
                 .topRated(profile.getShiftRatingCount() != null && profile.getShiftRatingCount() >= 3
                         && profile.getShiftRatingAvg() != null && profile.getShiftRatingAvg().compareTo(new java.math.BigDecimal("4.50")) >= 0)
                 .documents(documents)

@@ -66,6 +66,7 @@ public class CandidateProfileDto {
     private List<String> skills;
     private List<String> languages;
     private List<String> preferredCities;
+    private List<String> weeklyAvailability;
     private Boolean openToWork;
     private Boolean relocate;
     private String kycStatus; // DOCUMENTS_REQUIRED, PENDING, VERIFIED, REJECTED
@@ -77,6 +78,7 @@ public class CandidateProfileDto {
     private Double shiftRatingAvg;
     private Integer shiftRatingCount;
     private Integer completedShiftsCount;
+    private java.time.Instant shiftAccessBlockedUntil;
     private Boolean topRated;
 
     // Associated sub-resources

@@ -48,6 +48,12 @@ public class HuddlePost {
     @Column(name = "audio_duration")
     private Integer audioDuration;
 
+    @Column(name = "repost_of")
+    private UUID repostOf;
+
+    @Column(name = "repost_note", columnDefinition = "TEXT")
+    private String repostNote;
+
     @Builder.Default
     @Column(name = "is_anonymous", nullable = false)
     private Boolean isAnonymous = false;

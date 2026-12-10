@@ -125,6 +125,28 @@ public class ShiftClaim {
     @Column(name = "cancelled_at")
     private Instant cancelledAt;
 
+    @Column(name = "claim_expires_at")
+    private Instant claimExpiresAt;
+
+    @Column(name = "timesheet_submitted_at")
+    private Instant timesheetSubmittedAt;
+
+    @Column(name = "no_show_at")
+    private Instant noShowAt;
+
+    @Builder.Default
+    @Column(name = "reliability_strike_points", nullable = false)
+    private Integer reliabilityStrikePoints = 0;
+
+    @Column(name = "candidate_rating")
+    private Integer candidateRating;
+
+    @Column(name = "candidate_review", columnDefinition = "TEXT")
+    private String candidateReview;
+
+    @Column(name = "candidate_rated_at")
+    private Instant candidateRatedAt;
+
     @Column(name = "disbursed_at")
     private Instant disbursedAt;
 }

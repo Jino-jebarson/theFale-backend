@@ -74,14 +74,14 @@ public class CandidateEarningsController {
     }
 
     @PostMapping("/{id}/rate")
-    @PreAuthorize("hasRole('FACILITY')")
-    @Operation(summary = "Submit 1-5 star hospital performance rating for a completed shift")
+    @PreAuthorize("hasAnyRole('CANDIDATE', 'FACILITY')")
+    @Operation(summary = "Submit a post-shift rating as the clinician or facility")
     public ResponseEntity<ApiResponse<ShiftClaimDto>> rateShiftClaim(
             @AuthenticationPrincipal CustomUserPrincipal principal,
             @PathVariable UUID id,
             @Valid @RequestBody RateShiftClaimRequest request) {
         ShiftClaimDto claim = shiftClaimService.rateShiftClaim(principal, id, request);
-        return ResponseEntity.ok(ApiResponse.success("Clinician shift rating recorded successfully", claim));
+        return ResponseEntity.ok(ApiResponse.success("Shift feedback recorded successfully", claim));
     }
 
     @PostMapping("/{id}/cancel")

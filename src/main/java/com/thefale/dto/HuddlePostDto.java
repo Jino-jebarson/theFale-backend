@@ -33,5 +33,9 @@ public class HuddlePostDto {
     private Boolean isMentor;
     private Integer mentorYrs;
     private Boolean isHospital;
+    private UUID repostOf;
+    private String repostNote;
+    private String repostOriginalAuthorName;
+    private String repostOriginalAuthorRole;
     private Instant createdAt;
 }

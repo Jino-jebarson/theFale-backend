@@ -20,6 +20,16 @@ public class JobPostingDto {
     private String facilityName;
     private String facilityCity;
     private String facilityAccreditation;
+    private String facilityKycStatus;
+    private String facilityAbout;
+    private String facilityType;
+    private String facilityWebsite;
+    private String facilityArea;
+    private String facilityState;
+    private String facilityPincode;
+    private String facilityLogoUrl;
+    private Integer facilityBeds;
+    private Integer facilityIcuBeds;
     private String title;
     private String department;
     private String employmentType;
@@ -36,6 +46,7 @@ public class JobPostingDto {
     private String experienceRequired;
     private String qualificationRequired;
     private String description;
+    private Integer matchScore;
     private String status;
     private Instant postedAt;
     private Instant createdAt;
